@@ -16,6 +16,7 @@ from app.core.database import async_session
 from app.models.user import User
 from app.models.weekly_plan import WeeklyPlan
 from app.models.workout import Workout
+from app.models.nutrition_plan import NutritionPlan
 from app.services.training_plan import (
     generate_weekly_plan,
     format_plan_message,
@@ -23,6 +24,7 @@ from app.services.training_plan import (
     get_base_weekly_volume,
     calculate_total_weeks,
 )
+from app.services.nutrition import format_meal_reminder
 from app.services.whatsapp import send_message
 
 logger = logging.getLogger(__name__)
@@ -147,6 +149,85 @@ async def send_weekly_reports():
                 logger.error(f"Error generating report for user {user.id}: {e}")
 
     logger.info("Weekly reports completed")
+
+
+async def send_nutrition_reminders(meal_key: str):
+    """
+    Send nutrition reminders for a specific meal to all users with active plans.
+
+    Args:
+        meal_key: Key identifying the meal (e.g., 'shot_matinal', 'almoco')
+    """
+    meal_display_names = {
+        "shot_matinal": "Shot Matinal",
+        "pre_treino": "Pre-treino",
+        "cafe_da_manha": "Cafe da Manha",
+        "lanche_da_manha": "Lanche da Manha",
+        "almoco": "Almoco",
+        "lanche_da_tarde_1": "Lanche da Tarde 1",
+        "lanche_da_tarde_2": "Lanche da Tarde 2",
+        "jantar": "Jantar",
+        "shot_noturno": "Shot Noturno",
+        "hidratacao": "Hidratacao",
+    }
+
+    logger.info(f"Sending nutrition reminders for: {meal_key}")
+
+    async with async_session() as db:
+        # Get all active nutrition plans with reminders enabled
+        result = await db.execute(
+            select(NutritionPlan).where(
+                NutritionPlan.active == True,
+                NutritionPlan.reminders_enabled == True,
+            )
+        )
+        plans = result.scalars().all()
+
+        sent_count = 0
+        for plan in plans:
+            try:
+                # Get the user
+                user_result = await db.execute(
+                    select(User).where(User.id == plan.user_id)
+                )
+                user = user_result.scalar_one_or_none()
+                if not user:
+                    continue
+
+                # Find the matching meal in the plan
+                meals = plan.meals or []
+                display_name = meal_display_names.get(meal_key, meal_key)
+
+                matching_meal = None
+                for meal in meals:
+                    if meal.get("name", "").lower().replace(" ", "_") == meal_key.lower():
+                        matching_meal = meal
+                        break
+                    if meal.get("name", "") == display_name:
+                        matching_meal = meal
+                        break
+
+                if not matching_meal:
+                    # Special case: hydration reminder
+                    if meal_key == "hidratacao":
+                        await send_message(
+                            user.whatsapp_number,
+                            f"💧 *Lembrete de Hidratacao*\n\n"
+                            f"{user.name or 'Oi'}, lembre de beber agua! "
+                            f"Meta: 2.5L por dia."
+                        )
+                        sent_count += 1
+                    continue
+
+                # Format and send the reminder
+                reminder_msg = format_meal_reminder(matching_meal, user.name or "")
+                await send_message(user.whatsapp_number, reminder_msg)
+                sent_count += 1
+
+            except Exception as e:
+                logger.error(f"Error sending nutrition reminder to user {plan.user_id}: {e}")
+
+        logger.info(f"Nutrition reminders ({meal_key}) sent to {sent_count} users")
 
 
 async def _generate_weekly_report(db: AsyncSession, user: User) -> str:
