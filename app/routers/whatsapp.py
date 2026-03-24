@@ -19,9 +19,16 @@ from app.models.user import User
 from app.models.conversation import Conversation
 from app.models.workout import Workout
 from app.models.weekly_plan import WeeklyPlan
+from app.models.nutrition_plan import NutritionPlan
 from app.services.whatsapp import parse_incoming_message, send_message
 from app.services.coach_ai import process_message
 from app.services.training_plan import format_plan_message
+from app.services.nutrition import (
+    download_whatsapp_media,
+    extract_text_from_pdf,
+    parse_meals_from_text,
+    get_default_reminder_times,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -55,11 +62,20 @@ async def receive_message(request: Request, db: AsyncSession = Depends(get_db)):
 
     phone = parsed["phone"]
     user_message = parsed["message"]
+    msg_type = parsed["type"]
+    media_id = parsed.get("media_id")
+    file_name = parsed.get("file_name")
+    mime_type = parsed.get("mime_type", "")
 
-    logger.info(f"Message from {phone}: {user_message[:100]}")
+    logger.info(f"Message from {phone} (type={msg_type}): {user_message[:100]}")
 
     # Get or create user
     user = await _get_or_create_user(db, phone)
+
+    # Handle document uploads (PDF nutrition plans)
+    if msg_type == "document" and media_id and mime_type == "application/pdf":
+        await _handle_nutrition_pdf(db, user, phone, media_id, file_name)
+        return {"status": "ok"}
 
     # Save user message to conversation history
     conv_msg = Conversation(user_id=user.id, role="user", content=user_message)
@@ -72,8 +88,11 @@ async def receive_message(request: Request, db: AsyncSession = Depends(get_db)):
     # Build user data dict for the AI
     user_data = _user_to_dict(user)
 
+    # Get active nutrition plan if exists
+    nutrition_context = await _get_nutrition_context(db, user.id)
+
     # Process through AI
-    result = await process_message(user_message, user_data, history)
+    result = await process_message(user_message, user_data, history, nutrition_context=nutrition_context)
 
     # Apply profile updates
     if result.get("profile_updates"):
@@ -178,6 +197,99 @@ def _user_to_dict(user: User) -> dict:
         "current_week": user.current_week,
         "total_weeks": user.total_weeks,
     }
+
+
+async def _handle_nutrition_pdf(db: AsyncSession, user: User, phone: str, media_id: str, file_name: str):
+    """Handle an uploaded PDF nutrition plan."""
+    logger.info(f"Processing nutrition PDF from user {user.id}: {file_name}")
+
+    # Send acknowledgment
+    await send_message(phone, "Recebi seu plano alimentar! Estou analisando o PDF... ")
+
+    # Download the PDF
+    pdf_bytes = await download_whatsapp_media(media_id)
+    if not pdf_bytes:
+        await send_message(phone, "Nao consegui baixar o arquivo. Pode enviar novamente?")
+        return
+
+    # Extract text from PDF
+    plan_text = extract_text_from_pdf(pdf_bytes)
+    if not plan_text.strip():
+        await send_message(phone, "Nao consegui ler o conteudo do PDF. O arquivo pode estar escaneado como imagem. Pode me enviar o plano como texto?")
+        return
+
+    # Parse meals structure
+    meals = parse_meals_from_text(plan_text)
+
+    # Deactivate any existing plans
+    existing_plans = await db.execute(
+        select(NutritionPlan).where(
+            NutritionPlan.user_id == user.id,
+            NutritionPlan.active == True,
+        )
+    )
+    for old_plan in existing_plans.scalars().all():
+        old_plan.active = False
+
+    # Save new plan
+    nutrition_plan = NutritionPlan(
+        user_id=user.id,
+        plan_text=plan_text,
+        meals=meals,
+        file_name=file_name,
+        active=True,
+        reminders_enabled=True,
+        reminder_times=get_default_reminder_times(),
+    )
+    db.add(nutrition_plan)
+
+    # Save to conversation history
+    conv_msg = Conversation(
+        user_id=user.id,
+        role="user",
+        content=f"[Enviou plano alimentar: {file_name}]",
+    )
+    db.add(conv_msg)
+
+    # Generate confirmation message
+    meal_names = [m["name"] for m in meals] if meals else []
+    meal_list = "\n".join(f"  - {name}" for name in meal_names)
+
+    response = (
+        f"Pronto! Analisei seu plano alimentar.\n\n"
+        f"Encontrei {len(meals)} refeicoes/momentos:\n{meal_list}\n\n"
+        f"Agora posso:\n"
+        f"1. Responder perguntas sobre seu plano\n"
+        f"2. Te lembrar nos horarios das refeicoes\n"
+        f"3. Sugerir o que comer antes/depois dos treinos\n\n"
+        f"Os lembretes estao ativados! Para desativar, diga \"desativar lembretes\".\n"
+        f"Pode me perguntar qualquer coisa sobre sua alimentacao!"
+    )
+
+    conv_resp = Conversation(user_id=user.id, role="assistant", content=response)
+    db.add(conv_resp)
+
+    user.last_message_at = datetime.utcnow()
+    await db.commit()
+
+    await send_message(phone, response)
+    logger.info(f"Nutrition plan saved for user {user.id}: {len(meals)} meals parsed")
+
+
+async def _get_nutrition_context(db: AsyncSession, user_id: int) -> str:
+    """Get the active nutrition plan context for a user."""
+    result = await db.execute(
+        select(NutritionPlan).where(
+            NutritionPlan.user_id == user_id,
+            NutritionPlan.active == True,
+        ).order_by(NutritionPlan.created_at.desc()).limit(1)
+    )
+    plan = result.scalar_one_or_none()
+    if not plan:
+        return ""
+
+    from app.services.nutrition import build_nutrition_context
+    return build_nutrition_context(plan.plan_text, plan.meals or [])
 
 
 async def _apply_profile_updates(db: AsyncSession, user: User, updates: dict):

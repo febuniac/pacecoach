@@ -9,7 +9,7 @@ from apscheduler.triggers.cron import CronTrigger
 from app.core.database import init_db
 from app.routers.whatsapp import router as whatsapp_router
 from app.routers.test_chat import router as test_chat_router
-from app.services.scheduler import send_weekly_plans, send_weekly_reports
+from app.services.scheduler import send_weekly_plans, send_weekly_reports, send_nutrition_reminders
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -39,6 +39,28 @@ async def lifespan(app: FastAPI):
         id="weekly_reports",
         replace_existing=True,
     )
+
+    # Nutrition reminders (BRT = UTC-3, so add 3 hours)
+    nutrition_schedule = {
+        "shot_matinal": {"hour": 9, "minute": 30},      # 06:30 BRT
+        "cafe_da_manha": {"hour": 11, "minute": 0},     # 08:00 BRT
+        "lanche_da_manha": {"hour": 13, "minute": 30},  # 10:30 BRT
+        "almoco": {"hour": 15, "minute": 30},            # 12:30 BRT
+        "hidratacao": {"hour": 17, "minute": 0},         # 14:00 BRT
+        "lanche_da_tarde_1": {"hour": 18, "minute": 30}, # 15:30 BRT
+        "lanche_da_tarde_2": {"hour": 20, "minute": 0},  # 17:00 BRT
+        "jantar": {"hour": 23, "minute": 0},              # 20:00 BRT
+        "shot_noturno": {"hour": 1, "minute": 0},         # 22:00 BRT (next day UTC)
+    }
+    for meal_key, time_config in nutrition_schedule.items():
+        scheduler.add_job(
+            send_nutrition_reminders,
+            CronTrigger(hour=time_config["hour"], minute=time_config["minute"]),
+            args=[meal_key],
+            id=f"nutrition_{meal_key}",
+            replace_existing=True,
+        )
+    logger.info(f"Nutrition reminders scheduled: {len(nutrition_schedule)} meals")
 
     scheduler.start()
     logger.info("Scheduler started")

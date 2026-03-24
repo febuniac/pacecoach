@@ -137,6 +137,10 @@ def parse_incoming_message(body: dict) -> Optional[dict]:
         message_id = msg.get("id", "")
 
         text = ""
+        media_id = None
+        file_name = None
+        mime_type = None
+
         if msg_type == "text":
             text = msg.get("text", {}).get("body", "")
         elif msg_type == "interactive":
@@ -147,8 +151,23 @@ def parse_incoming_message(body: dict) -> Optional[dict]:
                 text = interactive.get("list_reply", {}).get("title", "")
         elif msg_type == "button":
             text = msg.get("button", {}).get("text", "")
+        elif msg_type == "document":
+            doc = msg.get("document", {})
+            media_id = doc.get("id")
+            file_name = doc.get("filename", "document")
+            mime_type = doc.get("mime_type", "")
+            text = msg.get("text", {}).get("body", "") or f"[Documento: {file_name}]"
+        elif msg_type == "image":
+            image = msg.get("image", {})
+            media_id = image.get("id")
+            mime_type = image.get("mime_type", "")
+            text = msg.get("image", {}).get("caption", "") or "[Imagem enviada]"
 
-        if not text or not phone:
+        if not phone:
+            return None
+
+        # For document/image types, we need media_id even without text
+        if not text and not media_id:
             return None
 
         return {
@@ -156,6 +175,9 @@ def parse_incoming_message(body: dict) -> Optional[dict]:
             "message": text,
             "message_id": message_id,
             "type": msg_type,
+            "media_id": media_id,
+            "file_name": file_name,
+            "mime_type": mime_type,
         }
     except (IndexError, KeyError) as e:
         logger.error(f"Error parsing WhatsApp message: {e}")

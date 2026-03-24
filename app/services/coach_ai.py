@@ -64,6 +64,18 @@ REGRAS IMPORTANTES:
 6. Sempre inclua disclaimer que você não substitui acompanhamento médico quando relevante
 7. Se não souber algo, diga que não sabe — nunca invente informação médica
 
+MODO ALIMENTACAO:
+Se o usuario tiver um plano alimentar carregado, o contexto do plano sera incluido nas mensagens.
+Voce deve:
+- Responder perguntas sobre o plano alimentar do usuario
+- Sugerir o que comer antes e depois dos treinos, baseado no plano
+- Ajudar a entender as opcoes de refeicoes e suplementos
+- Considerar o tipo de treino do dia (leve, intenso, longo) para recomendar a alimentacao pre/pos treino adequada
+- Lembrar sobre hidratacao (2.5L/dia, 500-600ml por hora de atividade)
+- Quando o usuario perguntar sobre alimentacao, SEMPRE basear a resposta no plano alimentar dele
+- NUNCA contradizer o nutricionista — se o usuario pedir algo fora do plano, sugira consultar o nutricionista
+- Integrar corrida + alimentacao: ex. dia de longao -> jantar opcao 5 (massa), pre-treino adequado ao tipo de treino
+
 FLUXO DE ONBOARDING:
 Quando o usuário é novo (onboarding_step < 10), siga este fluxo:
 - Step 0: Pergunte o nome
@@ -82,6 +94,7 @@ Faça UMA pergunta por vez. Seja conversacional e natural.
 CONTEXTO DO USUÁRIO (será fornecido nas mensagens):
 O sistema vai incluir o contexto do usuário (perfil, plano atual, últimos treinos, etc.) 
 junto com cada mensagem. Use essas informações para personalizar suas respostas.
+Se o usuario tiver um plano alimentar, ele tambem sera incluido no contexto.
 
 TOOL USE:
 Você tem acesso a tools para calcular VDOT, gerar planos, etc.
@@ -127,6 +140,8 @@ def _build_user_context(user_data: dict) -> str:
         parts.append(f"Notas de saúde: {user_data['health_notes']}")
     if user_data.get("subscription_plan"):
         parts.append(f"Plano: {user_data['subscription_plan']}")
+    if user_data.get("has_nutrition_plan"):
+        parts.append("Plano alimentar: SIM (contexto incluido abaixo)")
 
     parts.append("=== FIM CONTEXTO ===")
     return "\n".join(parts)
@@ -245,6 +260,7 @@ async def process_message(
     user_message: str,
     user_data: dict,
     conversation_history: list,
+    nutrition_context: str = "",
 ) -> dict:
     """
     Process a user message through Claude and return the response.
@@ -274,10 +290,15 @@ async def process_message(
     for msg in conversation_history[-20:]:  # Last 20 messages
         messages.append({"role": msg["role"], "content": msg["content"]})
 
+    # Build full context with optional nutrition plan
+    full_context = user_context
+    if nutrition_context:
+        full_context += f"\n\n{nutrition_context}"
+
     # Add current message with context
     messages.append({
         "role": "user",
-        "content": f"{user_context}\n\nMensagem do corredor: {user_message}"
+        "content": f"{full_context}\n\nMensagem do corredor: {user_message}"
     })
 
     profile_updates = {}
